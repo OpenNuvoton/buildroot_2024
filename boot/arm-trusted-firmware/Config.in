@@ -9,6 +9,25 @@ config BR2_TARGET_ARM_TRUSTED_FIRMWARE
 
 if BR2_TARGET_ARM_TRUSTED_FIRMWARE
 
+choice
+	prompt "System reset method"
+	default BR2_TARGET_TFA_SYSTEM_RESET_CHIP
+	depends on BR2_NUVOTON_MA35D1 || BR2_NUVOTON_MA35D0 || BR2_NUVOTON_MA35H0
+	help
+	  Select how SYSTEM_RESET resets the MA35 series.
+
+config BR2_TARGET_TFA_SYSTEM_RESET_CHIP
+	bool "Chip reset"
+	help
+	  Reset the whole chip, including the M4 (RTP) core.
+
+config BR2_TARGET_TFA_SYSTEM_RESET_WDT1
+	bool "WDT1 reset"
+	help
+	  Reset through WDT1. Only the A35 is reset and the M4 (RTP)
+	  core keeps running.
+endchoice
+
 config BR2_TARGET_ARM_TRUSTED_FIRMWARE_LOAD_SCP_BL2
         bool "Add SCP BL2 image into FIP Image"
         help
