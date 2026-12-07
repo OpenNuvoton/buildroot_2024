@@ -421,6 +421,35 @@ define UBOOT_BUILD_OMAP_IFT
 		-c $(call qstrip,$(BR2_TARGET_UBOOT_OMAP_IFT_CONFIG))
 endef
 
+ifeq ($(BR2_ANTI_ROLLBACK_AB_BOOT),y)
+UBOOT_DEPENDENCIES += host-uboot-tools host-openssl host-dtc
+
+# Embed the FIT public key into u-boot.bin before ATF packs it into fip.bin.
+# Placeholder Image/dtb only let mkimage -K write the key into the dtb.
+define MA35_UBOOT_EMBED_FIT_KEY
+	mkdir -p $(BINARIES_DIR)/keys
+	if [ ! -f $(BINARIES_DIR)/keys/dev.key ] || [ ! -f $(BINARIES_DIR)/keys/dev.crt ]; then \
+		rm -f $(BINARIES_DIR)/keys/dev.key $(BINARIES_DIR)/keys/dev.crt; \
+		$(HOST_DIR)/bin/openssl genpkey -algorithm RSA \
+			-out $(BINARIES_DIR)/keys/dev.key \
+			-pkeyopt rsa_keygen_bits:2048 && \
+		$(HOST_DIR)/bin/openssl req -batch -new -x509 \
+			-key $(BINARIES_DIR)/keys/dev.key \
+			-out $(BINARIES_DIR)/keys/dev.crt || exit 1; \
+	fi
+	rm -rf $(@D)/fitkey && mkdir -p $(@D)/fitkey
+	head -c 16 /dev/zero > $(@D)/fitkey/Image
+	cp -f $(@D)/u-boot.dtb $(@D)/fitkey/Image.dtb
+	cp -f $(@D)/u-boot.dtb $(@D)/fitkey/u-boot-fit.dtb
+	sed 's|LINUX_VERSION|<1>|g' $(TOPDIR)/board/nuvoton/ma35d1/rollback/Image.its > $(@D)/fitkey/Image.its
+	cd $(@D)/fitkey && $(HOST_DIR)/bin/mkimage -f Image.its -K u-boot-fit.dtb \
+		-k $(BINARIES_DIR)/keys -r dummy.fit
+	cat $(@D)/u-boot-nodtb.bin $(@D)/fitkey/u-boot-fit.dtb > $(BINARIES_DIR)/u-boot.bin
+	rm -rf $(@D)/fitkey
+endef
+UBOOT_POST_INSTALL_IMAGES_HOOKS += MA35_UBOOT_EMBED_FIT_KEY
+endif
+
 define UBOOT_INSTALL_IMAGES_CMDS
 	$(foreach f,$(UBOOT_BINS), \
 			cp -dpf $(@D)/$(f) $(BINARIES_DIR)/

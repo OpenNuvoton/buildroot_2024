@@ -54,12 +54,11 @@ make_signed_fit() {
 
 	(
 		cd "${bindir}" || exit 1
+		cp -f "${MACHINE}.dtb" Image.dtb || exit 1
 		sed "s|LINUX_VERSION|<${linux_ver}>|g" "${PROJECT_DIR}/rollback/Image.its" > Image.its || exit 1
-		cp -f u-boot.dtb u-boot-fit.dtb
-		rm -f Image.fit u-boot.bin
-		"${HOST_DIR}/bin/mkimage" -f Image.its -K u-boot-fit.dtb -k keys/ -r Image.fit || exit 1
-		cat u-boot-nodtb.bin u-boot-fit.dtb > u-boot.bin || exit 1
-	)
+		rm -f Image.fit
+		"${HOST_DIR}/bin/mkimage" -f Image.its -k keys/ -r Image.fit || exit 1
+	) || return 1
 }
 #
 # dtb_list extracts the list of DTB files from BR2_LINUX_KERNEL_INTREE_DTS_NAME
