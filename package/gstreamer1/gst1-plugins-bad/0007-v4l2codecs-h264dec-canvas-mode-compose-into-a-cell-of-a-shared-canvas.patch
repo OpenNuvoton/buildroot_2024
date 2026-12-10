@@ -1,0 +1,417 @@
+From 0c61aad1349870d2235022dfb7fa65bc158b407d Mon Sep 17 00:00:00 2001
+From: Joey Lu <yclu4@nuvoton.com>
+Date: Mon, 7 Dec 2026 19:03:54 +0800
+Subject: [PATCH] v4l2codecs: h264dec canvas mode: compose into a cell of a
+ shared canvas
+
+When downstream answers the custom query "nucanvas/cell" the CAPTURE queue is
+the shared NV12 canvas: S_FMT gets the canvas size, COMPOSE the cell, and every
+V4L2 index is an imported DMABUF wrapping the one canvas dmabuf (the driver
+keeps the reference pictures per index). Output caps stay the cell size; the
+buffers carry the cell as GstVideoMeta. Streams that say they reorder output
+are refused (the picture would show in decode order).
+---
+ sys/v4l2codecs/gstv4l2codecallocator.c |  44 +++++++-
+ sys/v4l2codecs/gstv4l2codecallocator.h |   6 ++
+ sys/v4l2codecs/gstv4l2codech264dec.c   | 139 ++++++++++++++++++++++++-
+ sys/v4l2codecs/gstv4l2decoder.c        |  20 +++-
+ sys/v4l2codecs/gstv4l2decoder.h        |   4 +
+ 5 files changed, 204 insertions(+), 9 deletions(-)
+
+diff --git a/sys/v4l2codecs/gstv4l2codecallocator.c b/sys/v4l2codecs/gstv4l2codecallocator.c
+index 40238bd..c237f3f 100644
+--- a/sys/v4l2codecs/gstv4l2codecallocator.c
++++ b/sys/v4l2codecs/gstv4l2codecallocator.c
+@@ -20,6 +20,8 @@
+ 
+ #include "gstv4l2codecallocator.h"
+ 
++#include <fcntl.h>
++#include <gst/allocators/allocators.h>
+ #include <gst/video/video.h>
+ #include <sys/types.h>
+ 
+@@ -50,6 +52,7 @@ struct _GstV4l2CodecAllocator
+ 
+   GstV4l2Decoder *decoder;
+   GstPadDirection direction;
++  GstMemory *canvas;            /* import mode: the dmabuf every buffer wraps */
+ };
+ 
+ G_DEFINE_TYPE_WITH_CODE (GstV4l2CodecAllocator, gst_v4l2_codec_allocator,
+@@ -74,7 +77,7 @@ gst_v4l2_codec_buffer_quark (void)
+ 
+ static GstV4l2CodecBuffer *
+ gst_v4l2_codec_buffer_new (GstAllocator * allocator, GstV4l2Decoder * decoder,
+-    GstPadDirection direction, gint index)
++    GstPadDirection direction, gint index, GstMemory * canvas)
+ {
+   GstV4l2CodecBuffer *buf;
+   guint i, num_mems;
+@@ -82,8 +85,16 @@ gst_v4l2_codec_buffer_new (GstAllocator * allocator, GstV4l2Decoder * decoder,
+   gsize sizes[GST_VIDEO_MAX_PLANES];
+   gsize offsets[GST_VIDEO_MAX_PLANES];
+ 
+-  if (!gst_v4l2_decoder_export_buffer (decoder, direction, index, fds, sizes,
+-          offsets, &num_mems))
++  if (canvas) {
++    /* imported: no EXPBUF, a private fd per index on the same canvas */
++    fds[0] = fcntl (gst_fd_memory_get_fd (canvas), F_DUPFD_CLOEXEC, 0);
++    if (fds[0] < 0)
++      return NULL;
++    sizes[0] = gst_memory_get_sizes (canvas, NULL, NULL);
++    offsets[0] = 0;
++    num_mems = 1;
++  } else if (!gst_v4l2_decoder_export_buffer (decoder, direction, index, fds,
++          sizes, offsets, &num_mems))
+     return NULL;
+ 
+   buf = g_new0 (GstV4l2CodecBuffer, 1);
+@@ -187,7 +198,7 @@ gst_v4l2_codec_allocator_prepare (GstV4l2CodecAllocator * self)
+ 
+   for (i = 0; i < self->pool_size; i++) {
+     GstV4l2CodecBuffer *buf = gst_v4l2_codec_buffer_new (GST_ALLOCATOR (self),
+-        decoder, direction, i);
++        decoder, direction, i, self->canvas);
+     g_queue_push_tail (&self->pool, buf);
+   }
+ 
+@@ -212,6 +223,7 @@ gst_v4l2_codec_allocator_dispose (GObject * object)
+ 
+   while ((buf = g_queue_pop_head (&self->pool)))
+     gst_v4l2_codec_buffer_free (buf);
++  gst_clear_mini_object ((GstMiniObject **) & self->canvas);
+ 
+   if (self->decoder) {
+     gst_v4l2_codec_allocator_detach (self);
+@@ -253,6 +265,8 @@ gst_v4l2_codec_allocator_new (GstV4l2Decoder * decoder,
+   self->direction = direction;
+   self->pool_size = num_buffers;
+ 
++  if (direction == GST_PAD_SRC)
++    gst_v4l2_decoder_set_src_dmabuf (decoder, FALSE);
+   if (!gst_v4l2_codec_allocator_prepare (self)) {
+     g_object_unref (self);
+     return NULL;
+@@ -261,6 +275,28 @@ gst_v4l2_codec_allocator_new (GstV4l2Decoder * decoder,
+   return self;
+ }
+ 
++GstV4l2CodecAllocator *
++gst_v4l2_codec_allocator_new_dmabuf (GstV4l2Decoder * decoder,
++    guint num_buffers, GstMemory * canvas)
++{
++  GstV4l2CodecAllocator *self =
++      g_object_new (GST_TYPE_V4L2_CODEC_ALLOCATOR, NULL);
++
++  self->decoder = g_object_ref (decoder);
++  self->direction = GST_PAD_SRC;
++  self->pool_size = num_buffers;
++  self->canvas = gst_memory_ref (canvas);
++
++  gst_v4l2_decoder_set_src_dmabuf (decoder, TRUE);
++  if (!gst_v4l2_codec_allocator_prepare (self)) {
++    gst_v4l2_decoder_set_src_dmabuf (decoder, FALSE);
++    g_object_unref (self);
++    return NULL;
++  }
++
++  return self;
++}
++
+ GstMemory *
+ gst_v4l2_codec_allocator_alloc (GstV4l2CodecAllocator * self)
+ {
+diff --git a/sys/v4l2codecs/gstv4l2codecallocator.h b/sys/v4l2codecs/gstv4l2codecallocator.h
+index 97fe1d2..90d49f1 100644
+--- a/sys/v4l2codecs/gstv4l2codecallocator.h
++++ b/sys/v4l2codecs/gstv4l2codecallocator.h
+@@ -36,6 +36,12 @@ GstV4l2CodecAllocator  *gst_v4l2_codec_allocator_new (GstV4l2Decoder * decoder,
+                                                       GstPadDirection direction,
+                                                       guint num_buffers);
+ 
++/* CAPTURE of a shared canvas: all @num_buffers V4L2 indices are imported DMABUF, every one wrapping @canvas
++ * (a dmabuf memory); they differ only by the index (the driver keeps the reference pictures per index). */
++GstV4l2CodecAllocator  *gst_v4l2_codec_allocator_new_dmabuf (GstV4l2Decoder * decoder,
++                                                             guint num_buffers,
++                                                             GstMemory * canvas);
++
+ GstMemory              *gst_v4l2_codec_allocator_alloc (GstV4l2CodecAllocator * allocator);
+ 
+ 
+diff --git a/sys/v4l2codecs/gstv4l2codech264dec.c b/sys/v4l2codecs/gstv4l2codech264dec.c
+index d435d12..0d394d9 100644
+--- a/sys/v4l2codecs/gstv4l2codech264dec.c
++++ b/sys/v4l2codecs/gstv4l2codech264dec.c
+@@ -69,6 +69,12 @@ struct _GstV4l2CodecH264Dec
+   gint crop_width;
+   gint crop_height;
+   gboolean add_borders;
++  /* nucanvas: the picture is composed into a cell of a shared canvas (see negotiate_canvas) */
++  gboolean canvas_mode;
++  GstVideoRectangle canvas_cell;
++  gint canvas_w, canvas_h;
++  gboolean no_reorder;
++  gboolean reorder_unknown;
+   gint coded_width;
+   gint coded_height;
+   guint bitdepth;
+@@ -311,6 +317,49 @@ get_pixel_bitdepth (GstV4l2CodecH264Dec * self)
+   return depth;
+ }
+ 
++/* nucanvas: downstream may answer the custom query "nucanvas/cell" with the canvas size and the cell of this
++ * stream. Then the CAPTURE format is the canvas, the picture is composed into the cell and the buffers are the
++ * canvas dmabuf (decide_allocation). Same contract as the stateful v4l2videodec patch. */
++static gboolean
++gst_v4l2_codec_h264_dec_query_canvas (GstV4l2CodecH264Dec * self)
++{
++  GstQuery *query;
++  const GstStructure *st;
++  gint x, y, w, h;
++  gboolean ok;
++
++  query = gst_query_new_custom (GST_QUERY_CUSTOM,
++      gst_structure_new_empty ("nucanvas/cell"));
++  ok = gst_pad_peer_query (GST_VIDEO_DECODER_SRC_PAD (self), query);
++  st = gst_query_get_structure (query);
++  ok = ok && gst_structure_get_int (st, "canvas-w", &self->canvas_w)
++      && gst_structure_get_int (st, "canvas-h", &self->canvas_h)
++      && gst_structure_get_int (st, "x", &x)
++      && gst_structure_get_int (st, "y", &y)
++      && gst_structure_get_int (st, "w", &w)
++      && gst_structure_get_int (st, "h", &h);
++  gst_query_unref (query);
++  if (!ok)
++    return FALSE;
++
++  if (!self->no_reorder) {
++    GST_ELEMENT_ERROR (self, STREAM, FORMAT,
++        ("Canvas mode needs an H.264 stream without output reordering"),
++        ("the picture would be shown in decode order"));
++    return FALSE;
++  }
++
++  if (self->reorder_unknown)
++    GST_WARNING_OBJECT (self,
++        "Canvas mode: the stream does not say it has no B-frames, assuming output order = decode order");
++
++  self->canvas_cell.x = x;
++  self->canvas_cell.y = y;
++  self->canvas_cell.w = w;
++  self->canvas_cell.h = h;
++  return TRUE;
++}
++
+ static gboolean
+ gst_v4l2_codec_h264_dec_negotiate (GstVideoDecoder * decoder)
+ {
+@@ -367,6 +416,16 @@ gst_v4l2_codec_h264_dec_negotiate (GstVideoDecoder * decoder)
+   gst_v4l2_decoder_set_src_crop (self->decoder, self->crop_width,
+       self->crop_height);
+ 
++  self->canvas_mode = gst_v4l2_codec_h264_dec_query_canvas (self);
++  if (self->canvas_mode) {
++    /* S_FMT gets the canvas size; the picture is composed into the cell below */
++    GstCaps *c = gst_caps_new_simple ("video/x-raw", "format", G_TYPE_STRING,
++        "NV12", "width", G_TYPE_INT, self->canvas_w, "height", G_TYPE_INT,
++        self->canvas_h, NULL);
++    gst_caps_unref (caps);
++    caps = c;
++  }
++
+   if (!gst_v4l2_decoder_select_src_format (self->decoder, caps, &self->vinfo)) {
+     GST_ELEMENT_ERROR (self, CORE, NEGOTIATION,
+         ("Unsupported bitdepth/chroma format"),
+@@ -377,8 +436,21 @@ gst_v4l2_codec_h264_dec_negotiate (GstVideoDecoder * decoder)
+   }
+   gst_caps_unref (caps);
+ 
+-  /* Not scaled: the display size is the SPS crop.  Scaled by the driver: the
+-   * CAPTURE size is the display size, nothing is left to crop or copy. */
++  if (self->canvas_mode) {
++    GstVideoRectangle r = self->canvas_cell;
++
++    if (!gst_v4l2_decoder_set_src_compose (self->decoder, &r)) {
++      GST_ELEMENT_ERROR (self, CORE, NEGOTIATION,
++          ("Driver cannot compose into the canvas cell"), (NULL));
++      return FALSE;
++    }
++    GST_INFO_OBJECT (self, "Canvas mode: cell %ix%i at %i,%i in %ix%i",
++        r.w, r.h, r.x, r.y, self->canvas_w, self->canvas_h);
++    self->display_width = r.w;
++    self->display_height = r.h;
++  } else
++      /* Not scaled: the display size is the SPS crop.  Scaled by the driver: the
++       * CAPTURE size is the display size, nothing is left to crop or copy. */
+   if ((guint) self->vinfo.width != (guint) self->coded_width ||
+       (guint) self->vinfo.height != (guint) self->coded_height) {
+     GST_INFO_OBJECT (self, "Scaled by the driver: %ix%i -> %ix%i",
+@@ -491,6 +563,60 @@ gst_v4l2_codec_h264_dec_decide_allocation (GstVideoDecoder * decoder,
+ 
+   min = MAX (2, min);
+ 
++  if (self->canvas_mode) {
++    GstBufferPool *cpool = NULL;
++    GstBuffer *cbuf = NULL;
++    GstMemory *cmem = NULL;
++    GstVideoInfo vinfo;
++    guint stride;
++
++    /* The canvas is the memory of the buffers of the downstream (nucanvas) pool */
++    if (gst_query_get_n_allocation_pools (query) > 0)
++      gst_query_parse_nth_allocation_pool (query, 0, &cpool, NULL, NULL, NULL);
++    if (cpool && gst_buffer_pool_set_active (cpool, TRUE)
++        && gst_buffer_pool_acquire_buffer (cpool, &cbuf, NULL) == GST_FLOW_OK)
++      cmem = gst_buffer_get_memory (cbuf, 0);
++    if (!cmem || !gst_is_fd_memory (cmem)) {
++      GST_ELEMENT_ERROR (self, RESOURCE, SETTINGS,
++          ("Canvas mode: downstream did not offer the canvas dmabuf"), (NULL));
++      gst_clear_buffer (&cbuf);
++      if (cmem)
++        gst_memory_unref (cmem);
++      return FALSE;
++    }
++    gst_buffer_unref (cbuf);
++
++    num_bitstream = 1 +
++        MAX (1, gst_v4l2_decoder_get_render_delay (self->decoder));
++    self->sink_allocator = gst_v4l2_codec_allocator_new (self->decoder,
++        GST_PAD_SINK, num_bitstream);
++    /* the DPB (kept as references) + the pictures in flight; every index costs a coded-size buffer in the driver */
++    self->src_allocator = self->sink_allocator ?
++        gst_v4l2_codec_allocator_new_dmabuf (self->decoder,
++        self->min_pool_size + min + 1, cmem) : NULL;
++    gst_memory_unref (cmem);
++    if (!self->src_allocator) {
++      GST_ELEMENT_ERROR (self, RESOURCE, NO_SPACE_LEFT,
++          ("Not enough memory to allocate canvas buffers."), (NULL));
++      g_clear_object (&self->sink_allocator);
++      return FALSE;
++    }
++
++    /* the buffers carry the cell as video meta (canvas stride, cell offset) */
++    vinfo = self->vinfo;
++    stride = vinfo.stride[0];
++    vinfo.width = self->canvas_cell.w;
++    vinfo.height = self->canvas_cell.h;
++    vinfo.offset[0] += self->canvas_cell.y * stride + self->canvas_cell.x;
++    vinfo.offset[1] += (self->canvas_cell.y / 2) * stride + self->canvas_cell.x;
++    self->src_pool = gst_v4l2_codec_pool_new (self->src_allocator, &vinfo);
++    self->has_videometa = TRUE;
++    self->copy_frames = FALSE;
++
++    return GST_VIDEO_DECODER_CLASS (parent_class)->decide_allocation
++        (decoder, query);
++  }
++
+   num_bitstream = 1 +
+       MAX (1, gst_v4l2_decoder_get_render_delay (self->decoder));
+ 
+@@ -964,6 +1090,15 @@ gst_v4l2_codec_h264_dec_new_sequence (GstH264Decoder * decoder,
+         self->chroma_format_idc);
+   }
+ 
++  /* Output order: a canvas shows the pictures in decode order (the VPU post-processor writes at decode time) */
++  self->no_reorder = !(sps->vui_parameters_present_flag
++      && sps->vui_parameters.bitstream_restriction_flag
++      && sps->vui_parameters.num_reorder_frames > 0);
++  self->reorder_unknown = self->no_reorder && sps->pic_order_cnt_type != 2
++      && sps->profile_idc != GST_H264_PROFILE_BASELINE
++      && !(sps->vui_parameters_present_flag
++      && sps->vui_parameters.bitstream_restriction_flag);
++
+   gst_v4l2_codec_h264_dec_fill_sequence (self, sps);
+   self->need_sequence = TRUE;
+ 
+diff --git a/sys/v4l2codecs/gstv4l2decoder.c b/sys/v4l2codecs/gstv4l2decoder.c
+index 879d598..fd18f73 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.c
++++ b/sys/v4l2codecs/gstv4l2decoder.c
+@@ -21,6 +21,7 @@
+ #include <config.h>
+ #endif
+ 
++#include <gst/allocators/allocators.h>
+ #include "gstv4l2codecallocator.h"
+ #include "gstv4l2codecpool.h"
+ #include "gstv4l2decoder.h"
+@@ -82,6 +83,8 @@ struct _GstV4l2Decoder
+   enum v4l2_buf_type src_buf_type;
+   enum v4l2_buf_type sink_buf_type;
+   gboolean mplane;
++  /* CAPTURE memory type: MMAP, or DMABUF when importing a shared canvas */
++  enum v4l2_memory src_memory;
+ 
+   /* properties */
+   gchar *media_device;
+@@ -618,6 +621,12 @@ gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self, GstCaps * caps,
+   return TRUE;
+ }
+ 
++void
++gst_v4l2_decoder_set_src_dmabuf (GstV4l2Decoder * self, gboolean dmabuf)
++{
++  self->src_memory = dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
++}
++
+ gint
+ gst_v4l2_decoder_request_buffers (GstV4l2Decoder * self,
+     GstPadDirection direction, guint num_buffers)
+@@ -625,7 +634,8 @@ gst_v4l2_decoder_request_buffers (GstV4l2Decoder * self,
+   gint ret;
+   struct v4l2_requestbuffers reqbufs = {
+     .count = num_buffers,
+-    .memory = V4L2_MEMORY_MMAP,
++    .memory = direction == GST_PAD_SRC && self->src_memory ?
++        self->src_memory : V4L2_MEMORY_MMAP,
+     .type = direction_to_buffer_type (self, direction),
+   };
+ 
+@@ -762,7 +772,7 @@ gst_v4l2_decoder_queue_src_buffer (GstV4l2Decoder * self, GstBuffer * buffer)
+   struct v4l2_plane planes[GST_VIDEO_MAX_PLANES];
+   struct v4l2_buffer buf = {
+     .type = self->src_buf_type,
+-    .memory = V4L2_MEMORY_MMAP,
++    .memory = self->src_memory ? self->src_memory : V4L2_MEMORY_MMAP,
+     .index = gst_v4l2_codec_buffer_get_index (buffer),
+   };
+ 
+@@ -778,6 +788,10 @@ gst_v4l2_decoder_queue_src_buffer (GstV4l2Decoder * self, GstBuffer * buffer)
+         .bytesused = gst_memory_get_sizes (mem, NULL, NULL),
+       };
+       /* *INDENT-ON* */
++      if (buf.memory == V4L2_MEMORY_DMABUF) {
++        planes[i].m.fd = gst_fd_memory_get_fd (mem);
++        planes[i].length = gst_memory_get_sizes (mem, NULL, NULL);
++      }
+     }
+   } else {
+     buf.bytesused = gst_buffer_get_size (buffer);
+@@ -825,7 +839,7 @@ gst_v4l2_decoder_dequeue_src (GstV4l2Decoder * self, guint32 * out_frame_num)
+   struct v4l2_plane planes[GST_VIDEO_MAX_PLANES] = { {0} };
+   struct v4l2_buffer buf = {
+     .type = self->src_buf_type,
+-    .memory = V4L2_MEMORY_MMAP,
++    .memory = self->src_memory ? self->src_memory : V4L2_MEMORY_MMAP,
+   };
+ 
+   if (self->mplane) {
+diff --git a/sys/v4l2codecs/gstv4l2decoder.h b/sys/v4l2codecs/gstv4l2decoder.h
+index 1ade8f8..c7f255d 100644
+--- a/sys/v4l2codecs/gstv4l2decoder.h
++++ b/sys/v4l2codecs/gstv4l2decoder.h
+@@ -68,6 +68,10 @@ gboolean          gst_v4l2_decoder_select_src_format (GstV4l2Decoder * self,
+                                                       GstCaps * caps,
+                                                       GstVideoInfo * info);
+ 
++/* CAPTURE buffers are imported dmabufs (the nucanvas canvas) instead of MMAP; call before request_buffers() */
++void              gst_v4l2_decoder_set_src_dmabuf (GstV4l2Decoder * self,
++                                                   gboolean dmabuf);
++
+ gint              gst_v4l2_decoder_request_buffers (GstV4l2Decoder * self,
+                                                     GstPadDirection direction,
+                                                     guint num_buffers);
+-- 
+2.43.0
+
