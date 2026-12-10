@@ -1,0 +1,13 @@
+config BR2_PACKAGE_GST1_NUCANVAS
+	bool "gst1-nucanvas"
+	depends on BR2_PACKAGE_GSTREAMER1
+	depends on BR2_PACKAGE_GST1_PLUGINS_BASE
+	select BR2_PACKAGE_LIBDRM
+	help
+	  GStreamer element that places several video streams into
+	  one shared NV12 canvas (MA35D1). With the MA35D1 patched
+	  v4l2jpegdec and v4l2slh264dec the VC8000 decoders write
+	  their picture straight into their cell of the canvas, so
+	  several live previews share one display plane.
+
+	  https://github.com/OpenNuvoton/MA35D1_Graphics
