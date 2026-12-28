@@ -422,7 +422,7 @@ define UBOOT_BUILD_OMAP_IFT
 endef
 
 ifeq ($(BR2_ANTI_ROLLBACK_AB_BOOT),y)
-UBOOT_DEPENDENCIES += host-uboot-tools host-openssl host-dtc
+UBOOT_DEPENDENCIES += host-openssl host-dtc
 
 # Embed the FIT public key into u-boot.bin before ATF packs it into fip.bin.
 # Placeholder Image/dtb only let mkimage -K write the key into the dtb.
@@ -442,7 +442,7 @@ define MA35_UBOOT_EMBED_FIT_KEY
 	cp -f $(@D)/u-boot.dtb $(@D)/fitkey/Image.dtb
 	cp -f $(@D)/u-boot.dtb $(@D)/fitkey/u-boot-fit.dtb
 	sed 's|LINUX_VERSION|<1>|g' $(TOPDIR)/board/nuvoton/ma35d1/rollback/Image.its > $(@D)/fitkey/Image.its
-	cd $(@D)/fitkey && $(HOST_DIR)/bin/mkimage -f Image.its -K u-boot-fit.dtb \
+	cd $(@D)/fitkey && $(@D)/tools/mkimage -f Image.its -K u-boot-fit.dtb \
 		-k $(BINARIES_DIR)/keys -r dummy.fit
 	cat $(@D)/u-boot-nodtb.bin $(@D)/fitkey/u-boot-fit.dtb > $(BINARIES_DIR)/u-boot.bin
 	rm -rf $(@D)/fitkey
