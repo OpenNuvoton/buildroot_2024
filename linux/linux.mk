@@ -513,6 +513,11 @@ ifeq ($(BR2_LINUX_KERNEL_DTS_SUPPORT),y)
 LINUX_DEPENDENCIES += host-bison host-flex
 
 ifeq ($(BR2_LINUX_KERNEL_DTB_IS_SELF_BUILT),)
+ifeq ($(BR2_NUVOTON_NUC9X0),y)
+define LINUX_BUILD_DTB
+	$(LINUX_MAKE_ENV) $(BR2_MAKE) $(LINUX_MAKE_FLAGS) -C $(@D) $(LINUX_DTBS)
+endef
+else
 define LINUX_BUILD_DTB
 	$(TOPDIR)/linux/dts-reserve \
 		$(LINUX_ARCH_PATH)/boot/dts/nuvoton/$(MA35).dtsi
@@ -538,6 +543,7 @@ define LINUX_BUILD_DTB
 		$(strip $(BR2_TARGET_ARM_TRUSTED_FIRMWARE_LOAD_A35_LEN)))
 	$(LINUX_MAKE_ENV) $(BR2_MAKE) $(LINUX_MAKE_FLAGS) -C $(@D) $(LINUX_DTBS)
 endef
+endif # BR2_NUVOTON_NUC9X0
 ifeq ($(BR2_LINUX_KERNEL_APPENDED_DTB),)
 define LINUX_INSTALL_DTB
 	# dtbs moved from arch/<ARCH>/boot to arch/<ARCH>/boot/dts since 3.8-rc1
